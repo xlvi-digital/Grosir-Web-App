@@ -1,15 +1,24 @@
 -- ============================================================
--- SKEMA DATABASE CLOUDFLARE D1 (SQLite) - GROSIR WEBAPP (TAHAP 1.1)
+-- 1/4: SKEMA TABEL & CONSTRAINT - CLOUDFLARE D1 (TAHAP 1.1)
 -- ============================================================
--- Seluruh harga disimpan dalam tipe INTEGER (satuan Rupiah penuh).
--- Integritas stok & transaksi dijaga oleh CHECK constraint + TRIGGER atomik.
--- Jalankan dengan:
---   npx wrangler d1 execute toko-grosir-db --local --file=./db/schema.sql
---   npx wrangler d1 execute toko-grosir-db --remote --file=./db/schema.sql
+-- File ini HANYA berisi pembuatan tabel (CREATE TABLE) dan constraint.
+-- Index dipisahkan ke db/indexes.sql.
+-- Trigger dipisahkan ke db/triggers.sql.
+-- Data awal ada di db/seed.sql.
+--
+-- Catatan Cloudflare D1:
+--   - D1 mengaktifkan foreign key enforcement secara otomatis, sehingga
+--     perintah PRAGMA foreign_keys = ON tidak dijalankan di sini.
+--   - Seluruh harga disimpan dalam tipe INTEGER (satuan Rupiah penuh).
+--
+-- Urutan eksekusi wajib pada database D1 kosong:
+--   1. db/schema.sql
+--   2. db/indexes.sql
+--   3. db/triggers.sql
+--   4. db/seed.sql
+-- ============================================================
 
-PRAGMA foreign_keys = ON;
-
--- 1. Pengaturan utama toko (1 baris aktif dengan id = 'utama')
+-- 1. Pengaturan utama toko (1 baris aktif dengan id = 'utama', tanpa FK)
 CREATE TABLE IF NOT EXISTS pengaturan_toko (
   id TEXT PRIMARY KEY CHECK (id = 'utama'),
   nama_toko TEXT NOT NULL,
@@ -27,7 +36,7 @@ CREATE TABLE IF NOT EXISTS pengaturan_toko (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
--- 2. Kategori produk sembako
+-- 2. Kategori produk sembako (tanpa FK)
 CREATE TABLE IF NOT EXISTS kategori (
   id TEXT PRIMARY KEY,
   nama TEXT NOT NULL,
@@ -39,7 +48,7 @@ CREATE TABLE IF NOT EXISTS kategori (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
--- 3. Katalog produk
+-- 3. Katalog produk (FK -> kategori)
 CREATE TABLE IF NOT EXISTS produk (
   id TEXT PRIMARY KEY,
   nama TEXT NOT NULL,
@@ -66,7 +75,7 @@ CREATE TABLE IF NOT EXISTS produk (
   FOREIGN KEY (kategori_id) REFERENCES kategori(id) ON UPDATE CASCADE ON DELETE RESTRICT
 );
 
--- 4. Skema harga grosir bertingkat per produk
+-- 4. Skema harga grosir bertingkat per produk (FK -> produk)
 CREATE TABLE IF NOT EXISTS harga_bertingkat (
   id TEXT PRIMARY KEY,
   produk_id TEXT NOT NULL,
@@ -78,7 +87,7 @@ CREATE TABLE IF NOT EXISTS harga_bertingkat (
   FOREIGN KEY (produk_id) REFERENCES produk(id) ON UPDATE CASCADE ON DELETE CASCADE
 );
 
--- 5. Pesanan (mendukung online & kasir di pengembangan berikutnya)
+-- 5. Pesanan online & kasir (tanpa FK)
 CREATE TABLE IF NOT EXISTS pesanan (
   id TEXT PRIMARY KEY,
   idempotency_key TEXT UNIQUE,
@@ -111,7 +120,7 @@ CREATE TABLE IF NOT EXISTS pesanan (
   CHECK (total = subtotal + ongkir)
 );
 
--- 6. Detail item pesanan (menyimpan snapshot nama & harga saat transaksi)
+-- 6. Detail item pesanan dengan snapshot nama & harga (FK -> pesanan, produk)
 CREATE TABLE IF NOT EXISTS item_pesanan (
   id TEXT PRIMARY KEY,
   pesanan_id TEXT NOT NULL,
@@ -131,7 +140,7 @@ CREATE TABLE IF NOT EXISTS item_pesanan (
   FOREIGN KEY (produk_id) REFERENCES produk(id) ON UPDATE CASCADE ON DELETE SET NULL
 );
 
--- 7. Riwayat perubahan stok (audit trail keluar/masuk/penyesuaian)
+-- 7. Riwayat perubahan stok / audit trail (FK -> produk, pesanan)
 CREATE TABLE IF NOT EXISTS pergerakan_stok (
   id TEXT PRIMARY KEY,
   produk_id TEXT NOT NULL,
@@ -155,107 +164,3 @@ CREATE TABLE IF NOT EXISTS pergerakan_stok (
   FOREIGN KEY (produk_id) REFERENCES produk(id) ON UPDATE CASCADE ON DELETE RESTRICT,
   FOREIGN KEY (pesanan_id) REFERENCES pesanan(id) ON UPDATE CASCADE ON DELETE SET NULL
 );
-
--- TRIGGER ATOMIK: Validasi produk aktif, validasi stok >= qty, catat pergerakan_stok,
--- kurangi stok secara bersyarat, dan pastikan tepat 1 baris ter-update.
--- Jika salah satu langkah gagal, RAISE(ABORT, ...) membatalkan seluruh batch D1.
--- Pesanan contoh (is_contoh = 1) dari seed.sql dilewati.
-CREATE TRIGGER IF NOT EXISTS trg_item_pesanan_kurangi_stok
-BEFORE INSERT ON item_pesanan
-FOR EACH ROW
-WHEN (SELECT is_contoh FROM pesanan WHERE id = NEW.pesanan_id) = 0
-BEGIN
-  SELECT RAISE(ABORT, 'ERR_PRODUCT_INACTIVE')
-  WHERE NEW.produk_id IS NULL
-     OR NOT EXISTS (
-       SELECT 1 FROM produk WHERE id = NEW.produk_id AND aktif = 1
-     );
-
-  SELECT RAISE(ABORT, 'ERR_INSUFFICIENT_STOCK')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM produk
-    WHERE id = NEW.produk_id
-      AND aktif = 1
-      AND status_stok != 'habis'
-      AND sisa_stok >= NEW.qty
-  );
-
-  INSERT INTO pergerakan_stok (
-    id, produk_id, pesanan_id, tipe, jumlah_perubahan,
-    stok_sebelum, stok_sesudah, keterangan, created_at
-  )
-  SELECT
-    'stok-' || NEW.id,
-    id,
-    NEW.pesanan_id,
-    CASE
-      WHEN (SELECT sumber FROM pesanan WHERE id = NEW.pesanan_id) = 'kasir' THEN 'keluar_kasir'
-      ELSE 'keluar_pesanan'
-    END,
-    -NEW.qty,
-    sisa_stok,
-    sisa_stok - NEW.qty,
-    'Pesanan ' || NEW.pesanan_id,
-    NEW.created_at
-  FROM produk
-  WHERE id = NEW.produk_id
-    AND aktif = 1
-    AND status_stok != 'habis'
-    AND sisa_stok >= NEW.qty;
-
-  SELECT RAISE(ABORT, 'ERR_STOCK_LOG_FAILED')
-  WHERE changes() != 1;
-
-  UPDATE produk
-  SET sisa_stok = sisa_stok - NEW.qty,
-      status_stok = CASE
-        WHEN sisa_stok - NEW.qty = 0 THEN 'habis'
-        WHEN sisa_stok - NEW.qty <= batas_stok_menipis THEN 'menipis'
-        ELSE 'tersedia'
-      END,
-      updated_at = NEW.created_at
-  WHERE id = NEW.produk_id
-    AND aktif = 1
-    AND status_stok != 'habis'
-    AND sisa_stok >= NEW.qty;
-
-  SELECT RAISE(ABORT, 'ERR_STOCK_UPDATE_FAILED')
-  WHERE changes() != 1;
-END;
-
--- Index untuk performa query katalog, harga grosir, riwayat pesanan, dan audit stok
-CREATE INDEX IF NOT EXISTS idx_kategori_aktif_urutan
-  ON kategori (aktif, urutan);
-
-CREATE INDEX IF NOT EXISTS idx_produk_kategori_aktif
-  ON produk (kategori_id, aktif, urutan);
-
-CREATE INDEX IF NOT EXISTS idx_produk_aktif_urutan
-  ON produk (aktif, urutan);
-
-CREATE INDEX IF NOT EXISTS idx_produk_unggulan
-  ON produk (unggulan, aktif);
-
-CREATE INDEX IF NOT EXISTS idx_harga_bertingkat_produk_qty
-  ON harga_bertingkat (produk_id, min_qty);
-
-CREATE INDEX IF NOT EXISTS idx_pesanan_created_at
-  ON pesanan (created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_pesanan_status
-  ON pesanan (status);
-
-CREATE INDEX IF NOT EXISTS idx_pesanan_sumber
-  ON pesanan (sumber);
-
-CREATE INDEX IF NOT EXISTS idx_item_pesanan_pesanan
-  ON item_pesanan (pesanan_id);
-
-CREATE INDEX IF NOT EXISTS idx_item_pesanan_produk
-  ON item_pesanan (produk_id);
-
-CREATE INDEX IF NOT EXISTS idx_pergerakan_stok_produk_created
-  ON pergerakan_stok (produk_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_pergerakan_stok_pesanan
-  ON pergerakan_stok (pesanan_id);

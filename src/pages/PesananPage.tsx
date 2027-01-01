@@ -109,6 +109,8 @@ export function PesananPage({
         return 'text-hutan-700';
       case 'Selesai':
         return 'text-stone-600';
+      case 'Dibatalkan':
+        return 'text-red-700';
     }
   };
 
@@ -249,8 +251,8 @@ export function PesananPage({
       </div>
 
       <p className="mt-6 text-center text-sm text-stone-500">
-        Catatan: Riwayat pesanan disimpan di memori browser perangkat ini (tanpa server), agar
-        website mudah di-hosting di GitHub Pages.
+        Catatan: Status pesanan diperbarui dari server menggunakan token akses yang tersimpan di
+        perangkat ini (berlaku 30 hari sejak pesanan dibuat).
       </p>
     </div>
   );

@@ -45,16 +45,19 @@ export function ProductBottomSheet({
   if (!produk) return null;
 
   const infoStok = labelStok(produk.stok);
-  const habis = produk.stok === 'habis';
+  const habis = produk.stok === 'habis' || produk.sisaStok <= 0;
+  const stokKurangDariMin = !habis && produk.sisaStok < produk.minimalOrder;
+  const tidakBisaDipesan = habis || stokKurangDariMin;
   const tierAktif = getTierAktif(produk, qty);
   const nextTier = getTierBerikutnya(produk, qty);
   const totalHarga = tierAktif.harga * qty;
   const totalEceran = produk.hargaEceran * qty;
   const totalHemat = Math.max(0, totalEceran - totalHarga);
-  const maxQty = habis ? 0 : Math.max(produk.minimalOrder, produk.sisaStok);
+  const maxQty = tidakBisaDipesan ? 0 : produk.sisaStok;
 
   const ubahQty = (next: number) => {
-    const clamped = Math.max(produk.minimalOrder, Math.min(maxQty || 999, next));
+    if (tidakBisaDipesan) return;
+    const clamped = Math.max(produk.minimalOrder, Math.min(maxQty, next));
     setQty(clamped);
   };
 
@@ -161,12 +164,12 @@ export function ProductBottomSheet({
             <div className="mt-2 grid grid-cols-1 gap-2 min-[390px]:grid-cols-3">
               {[...produk.tierHarga].sort((a, b) => a.minQty - b.minQty).map((tier) => {
                 const aktif = tierAktif.minQty === tier.minQty;
-                const tidakCukup = !habis && tier.minQty > maxQty;
+                const tidakCukup = tidakBisaDipesan || tier.minQty > maxQty;
                 return (
                   <button
                     key={tier.minQty}
                     type="button"
-                    disabled={habis || tidakCukup}
+                    disabled={tidakCukup}
                     onClick={() => ubahQty(tier.minQty)}
                     className={`flex min-h-[60px] flex-col items-start rounded-xl border p-2.5 text-left transition-colors ${
                       aktif
@@ -204,7 +207,7 @@ export function ProductBottomSheet({
             <div className="flex items-center gap-1.5 rounded-xl border border-stone-200 p-1">
               <button
                 type="button"
-                disabled={habis || qty <= produk.minimalOrder}
+                disabled={tidakBisaDipesan || qty <= produk.minimalOrder}
                 onClick={() => ubahQty(qty - 1)}
                 aria-label="Kurangi jumlah"
                 className="flex h-11 w-11 items-center justify-center rounded-lg bg-stone-100 text-stone-800 transition-colors hover:bg-stone-200 disabled:opacity-40"
@@ -217,7 +220,7 @@ export function ProductBottomSheet({
                 min={produk.minimalOrder}
                 max={maxQty || produk.minimalOrder}
                 value={qty}
-                disabled={habis}
+                disabled={tidakBisaDipesan}
                 onChange={(e) => {
                   const val = parseInt(e.target.value, 10);
                   if (!Number.isNaN(val)) ubahQty(val);
@@ -227,7 +230,7 @@ export function ProductBottomSheet({
               />
               <button
                 type="button"
-                disabled={habis || qty >= maxQty}
+                disabled={tidakBisaDipesan || qty >= maxQty}
                 onClick={() => ubahQty(qty + 1)}
                 aria-label="Tambah jumlah"
                 className="flex h-11 w-11 items-center justify-center rounded-lg bg-hutan-800 text-white transition-colors hover:bg-hutan-700 disabled:opacity-40"
@@ -242,7 +245,7 @@ export function ProductBottomSheet({
         <div className="pb-safe border-t border-stone-200 bg-white px-5 py-3.5">
           <button
             type="button"
-            disabled={habis}
+            disabled={tidakBisaDipesan}
             onClick={() => {
               onTambahKeranjang(produk, qty);
               onTutup();
@@ -251,9 +254,13 @@ export function ProductBottomSheet({
           >
             <span className="flex items-center gap-2">
               <ShoppingCart className="h-4 w-4" aria-hidden="true" />
-              {habis ? 'Stok sedang habis' : 'Tambah ke Keranjang'}
+              {habis
+                ? 'Stok sedang habis'
+                : stokKurangDariMin
+                  ? 'Stok kurang dari minimal order'
+                  : 'Tambah ke Keranjang'}
             </span>
-            {!habis && <span className="tabular-nums">{formatRupiah(totalHarga)}</span>}
+            {!tidakBisaDipesan && <span className="tabular-nums">{formatRupiah(totalHarga)}</span>}
           </button>
         </div>
       </div>

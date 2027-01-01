@@ -1,15 +1,24 @@
 import {
+  buildCorsHeaders,
+  checkRateLimit,
+  compareCanonicalId,
   constantTimeEqual,
+  deriveOrderAccessToken,
   errorResponse,
+  evaluateOrigin,
   generateAccessToken,
-  isSameOrigin,
+  getClientIp,
+  isOrderTokenExpired,
   isValidId,
   isValidIdempotencyKey,
   isValidPhone,
   jsonResponse,
+  parseOrderTokenTtlDays,
   readJsonBody,
+  resolveOrderTokenSecret,
   sha256Hex,
   validateTextField,
+  type OrderTokenSecretStatus,
 } from './http';
 import {
   calculateOrderTotals,
@@ -39,6 +48,7 @@ const MAX_ITEM_QTY = 100000;
 const MAX_ORDER_ID_ATTEMPTS = 3;
 const MAX_QUERY_PARAM_LENGTH = 100;
 const MAX_TOKEN_LENGTH = 256;
+let lastLoggedSecretStatus: OrderTokenSecretStatus = 'ok';
 
 function mapPengaturan(row: PengaturanRow): PengaturanTokoDTO {
   return {
@@ -85,20 +95,54 @@ function mapProduk(row: ProdukRow, tiers: HargaTierDTO[]): ProdukDTO {
   };
 }
 
+function getOrderTokenSecret(env: Env): string | null {
+  const result = resolveOrderTokenSecret(env.ORDER_TOKEN_SECRET, (status, message) => {
+    if (lastLoggedSecretStatus !== status) {
+      lastLoggedSecretStatus = status;
+      console.warn(message);
+    }
+  });
+  if (result.status === 'ok') {
+    lastLoggedSecretStatus = 'ok';
+  }
+  return result.secret;
+}
+
+function getOrderTokenTtlDays(env: Env): number {
+  return parseOrderTokenTtlDays(env.ORDER_TOKEN_TTL_DAYS);
+}
+
+function maskAddressForView(alamat: string, metode: MetodePengiriman): string {
+  if (metode === 'ambil') return 'Ambil di toko';
+  const trimmed = alamat.trim();
+  if (!trimmed) return '';
+  const maskedDigits = trimmed.replace(/\d/g, '*');
+  const parts = maskedDigits.split(/\s+/).filter(Boolean);
+  if (parts.length <= 2) {
+    const first = parts[0];
+    const preview = first.length > 10 ? first.slice(0, 10) : first;
+    return `${preview} •••`;
+  }
+  const prefix = parts.slice(0, 2).join(' ');
+  const capped = prefix.length > 20 ? prefix.slice(0, 20) : prefix;
+  return `${capped} •••`;
+}
+
 function mapPesanan(
   row: PesananRow,
   items: ItemPesananRow[],
-  options: { includePhone?: boolean } = {}
+  options: { minimizePii?: boolean } = {}
 ): PesananDTO {
+  const minimize = Boolean(options.minimizePii);
   return {
     id: row.id,
     tanggal: row.tanggal_tampil,
     status: row.status,
     metode: row.metode,
     namaPemesan: row.nama_pemesan,
-    noHp: options.includePhone ? row.no_hp : '',
-    alamat: row.alamat,
-    catatan: row.catatan,
+    noHp: minimize ? '' : row.no_hp,
+    alamat: minimize ? maskAddressForView(row.alamat, row.metode) : row.alamat,
+    catatan: minimize ? '' : row.catatan,
     items: items.map((item) => ({
       produkId: item.produk_id ?? '',
       nama: item.nama_produk,
@@ -167,7 +211,7 @@ async function findInternalOrderById(
     .prepare(
       `SELECT id, status, metode, nama_pemesan, no_hp, alamat, catatan,
               subtotal, hemat_grosir, ongkir, total, tanggal_tampil, is_contoh,
-              request_hash, access_token_hash
+              created_at, request_hash, access_token_hash
        FROM pesanan
        WHERE id = ?
        LIMIT 1`
@@ -179,7 +223,7 @@ async function findInternalOrderById(
   const itemRows = await loadOrderItems(db, orderRow.id);
   return {
     row: orderRow,
-    dto: mapPesanan(orderRow, itemRows, { includePhone: false }),
+    dto: mapPesanan(orderRow, itemRows, { minimizePii: true }),
   };
 }
 
@@ -191,7 +235,7 @@ async function findInternalOrderByIdempotencyKey(
     .prepare(
       `SELECT id, status, metode, nama_pemesan, no_hp, alamat, catatan,
               subtotal, hemat_grosir, ongkir, total, tanggal_tampil, is_contoh,
-              request_hash, access_token_hash
+              created_at, request_hash, access_token_hash
        FROM pesanan
        WHERE idempotency_key = ?
        LIMIT 1`
@@ -203,8 +247,32 @@ async function findInternalOrderByIdempotencyKey(
   const itemRows = await loadOrderItems(db, orderRow.id);
   return {
     row: orderRow,
-    dto: mapPesanan(orderRow, itemRows, { includePhone: false }),
+    dto: mapPesanan(orderRow, itemRows, { minimizePii: true }),
   };
+}
+
+async function recoverOrderAccessToken(
+  env: Env,
+  orderRow: PesananInternalRow,
+  idempotencyKey: string,
+  requestHash: string
+): Promise<string | undefined> {
+  const secret = getOrderTokenSecret(env);
+  if (!secret || !orderRow.access_token_hash) return undefined;
+  const ttlDays = getOrderTokenTtlDays(env);
+  if (isOrderTokenExpired(orderRow.created_at, ttlDays)) return undefined;
+
+  const candidate = await deriveOrderAccessToken(
+    secret,
+    orderRow.id,
+    idempotencyKey,
+    requestHash
+  );
+  const candidateHash = await sha256Hex(candidate);
+  if (!constantTimeEqual(orderRow.access_token_hash, candidateHash)) {
+    return undefined;
+  }
+  return candidate;
 }
 
 function extractOrderAccessToken(request: Request): string {
@@ -370,10 +438,25 @@ async function handleGetProductById(env: Env, id: string): Promise<Response> {
 async function handleGetOrderById(
   env: Env,
   id: string,
-  request: Request
+  request: Request,
+  url: URL
 ): Promise<Response> {
+  const originEval = evaluateOrigin(request, url, env.ALLOWED_ORIGINS);
+  if (!originEval.allowed) {
+    return errorResponse(403, 'FORBIDDEN_ORIGIN', 'Asal permintaan tidak diizinkan.');
+  }
+  const corsHeaders = buildCorsHeaders(originEval, 'GET, OPTIONS');
+
+  const rateLimitResp = await checkRateLimit(
+    env.ORDER_READ_LIMITER,
+    `order-read:${getClientIp(request)}`,
+    corsHeaders,
+    { scope: 'GET /api/orders/:id' }
+  );
+  if (rateLimitResp) return rateLimitResp;
+
   if (!isValidId(id, 64)) {
-    return errorResponse(400, 'INVALID_ORDER_ID', 'Kode pesanan tidak valid.');
+    return errorResponse(400, 'INVALID_ORDER_ID', 'Kode pesanan tidak valid.', corsHeaders);
   }
 
   const rawToken = extractOrderAccessToken(request);
@@ -381,17 +464,23 @@ async function handleGetOrderById(
     return errorResponse(
       401,
       'ORDER_TOKEN_REQUIRED',
-      'Token akses pesanan diperlukan untuk melihat status pesanan.'
+      'Token akses pesanan diperlukan untuk melihat status pesanan.',
+      corsHeaders
     );
   }
 
   if (rawToken.length > MAX_TOKEN_LENGTH) {
-    return errorResponse(403, 'INVALID_ORDER_TOKEN', 'Token akses pesanan tidak valid.');
+    return errorResponse(
+      403,
+      'INVALID_ORDER_TOKEN',
+      'Token akses pesanan tidak valid.',
+      corsHeaders
+    );
   }
 
   const order = await findInternalOrderById(env.DB, id);
   if (!order) {
-    return errorResponse(404, 'ORDER_NOT_FOUND', 'Pesanan tidak ditemukan.');
+    return errorResponse(404, 'ORDER_NOT_FOUND', 'Pesanan tidak ditemukan.', corsHeaders);
   }
 
   const tokenHash = await sha256Hex(rawToken);
@@ -399,10 +488,25 @@ async function handleGetOrderById(
     !order.row.access_token_hash ||
     !constantTimeEqual(order.row.access_token_hash, tokenHash)
   ) {
-    return errorResponse(403, 'INVALID_ORDER_TOKEN', 'Token akses pesanan tidak valid.');
+    return errorResponse(
+      403,
+      'INVALID_ORDER_TOKEN',
+      'Token akses pesanan tidak valid.',
+      corsHeaders
+    );
   }
 
-  return jsonResponse({ ok: true, data: order.dto });
+  const ttlDays = getOrderTokenTtlDays(env);
+  if (isOrderTokenExpired(order.row.created_at, ttlDays)) {
+    return errorResponse(
+      403,
+      'ORDER_TOKEN_EXPIRED',
+      `Token akses pesanan sudah kedaluwarsa (melebihi ${ttlDays} hari). Hubungi toko via WhatsApp untuk bantuan.`,
+      corsHeaders
+    );
+  }
+
+  return jsonResponse({ ok: true, data: order.dto }, 200, corsHeaders);
 }
 
 async function handleCreateOrder(
@@ -410,25 +514,51 @@ async function handleCreateOrder(
   request: Request,
   url: URL
 ): Promise<Response> {
-  if (!isSameOrigin(request, url)) {
+  const originEval = evaluateOrigin(request, url, env.ALLOWED_ORIGINS);
+  if (!originEval.allowed) {
     return errorResponse(
       403,
       'FORBIDDEN_ORIGIN',
       'Asal permintaan tidak diizinkan.'
     );
   }
+  const corsHeaders = buildCorsHeaders(originEval, 'POST, OPTIONS');
+
+  const rateLimitResp = await checkRateLimit(
+    env.ORDER_CREATE_LIMITER,
+    `order-create:${getClientIp(request)}`,
+    corsHeaders,
+    { scope: 'POST /api/orders' }
+  );
+  if (rateLimitResp) return rateLimitResp;
+
+  const errResp = (status: number, code: string, message: string) =>
+    errorResponse(status, code, message, corsHeaders);
+
+  const withCors = (response: Response): Response => {
+    if (Object.keys(corsHeaders).length === 0) return response;
+    const headers = new Headers(response.headers);
+    for (const [key, value] of Object.entries(corsHeaders)) {
+      headers.set(key, value);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
 
   const rawIdempotencyHeader = request.headers.get('Idempotency-Key');
   const idempotencyKey = (rawIdempotencyHeader ?? '').trim();
   if (!idempotencyKey) {
-    return errorResponse(
+    return errResp(
       400,
       'MISSING_IDEMPOTENCY_KEY',
       'Header Idempotency-Key wajib disertakan untuk membuat pesanan.'
     );
   }
   if (!isValidIdempotencyKey(idempotencyKey)) {
-    return errorResponse(
+    return errResp(
       400,
       'INVALID_IDEMPOTENCY_KEY',
       'Kunci idempotensi pesanan tidak valid.'
@@ -436,17 +566,17 @@ async function handleCreateOrder(
   }
 
   const parsed = await readJsonBody(request);
-  if (!parsed.ok) return parsed.response;
+  if (!parsed.ok) return withCors(parsed.response);
 
   if (!parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
-    return errorResponse(400, 'INVALID_BODY', 'Data pesanan harus berupa objek JSON.');
+    return errResp(400, 'INVALID_BODY', 'Data pesanan harus berupa objek JSON.');
   }
 
   const body = parsed.data as Record<string, unknown>;
 
   const metodeRaw = body.metode;
   if (metodeRaw !== 'antar' && metodeRaw !== 'ambil') {
-    return errorResponse(
+    return errResp(
       400,
       'INVALID_METHOD',
       'Metode penerimaan barang harus "antar" atau "ambil".'
@@ -460,7 +590,7 @@ async function handleCreateOrder(
     maxLength: 120,
     required: true,
   });
-  if (!namaCheck.ok) return namaCheck.response;
+  if (!namaCheck.ok) return withCors(namaCheck.response);
   const namaPemesan = namaCheck.value;
 
   const noHpCheck = validateTextField(body.noHp, {
@@ -468,10 +598,10 @@ async function handleCreateOrder(
     codePrefix: 'PHONE',
     maxLength: 25,
   });
-  if (!noHpCheck.ok) return noHpCheck.response;
+  if (!noHpCheck.ok) return withCors(noHpCheck.response);
   const noHp = noHpCheck.value;
   if (!isValidPhone(noHp)) {
-    return errorResponse(
+    return errResp(
       400,
       'INVALID_PHONE',
       'Format nomor WhatsApp atau HP tidak valid.'
@@ -483,7 +613,7 @@ async function handleCreateOrder(
     codePrefix: 'NOTES',
     maxLength: 300,
   });
-  if (!catatanCheck.ok) return catatanCheck.response;
+  if (!catatanCheck.ok) return withCors(catatanCheck.response);
   const catatan = catatanCheck.value;
 
   const alamatCheck = validateTextField(body.alamat, {
@@ -492,11 +622,11 @@ async function handleCreateOrder(
     maxLength: 300,
     required: metode === 'antar',
   });
-  if (!alamatCheck.ok) return alamatCheck.response;
+  if (!alamatCheck.ok) return withCors(alamatCheck.response);
   const alamat = metode === 'antar' ? alamatCheck.value : 'Ambil di toko';
 
   if (!Array.isArray(body.items) || body.items.length === 0) {
-    return errorResponse(
+    return errResp(
       400,
       'EMPTY_ITEMS',
       'Daftar barang pesanan tidak boleh kosong.'
@@ -504,7 +634,7 @@ async function handleCreateOrder(
   }
 
   if (body.items.length > MAX_ORDER_ITEMS) {
-    return errorResponse(
+    return errResp(
       400,
       'TOO_MANY_ITEMS',
       `Maksimal ${MAX_ORDER_ITEMS} jenis produk dalam satu pesanan.`
@@ -515,14 +645,14 @@ async function handleCreateOrder(
   const qtyByProduct = new Map<string, number>();
   for (const rawItem of body.items) {
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
-      return errorResponse(400, 'INVALID_ITEM', 'Format item pesanan tidak valid.');
+      return errResp(400, 'INVALID_ITEM', 'Format item pesanan tidak valid.');
     }
     const itemObj = rawItem as Record<string, unknown>;
     const produkId = typeof itemObj.produkId === 'string' ? itemObj.produkId.trim() : '';
     const qty = itemObj.qty;
 
     if (!isValidId(produkId, 80)) {
-      return errorResponse(400, 'INVALID_PRODUCT_ID', 'ID produk pesanan tidak valid.');
+      return errResp(400, 'INVALID_PRODUCT_ID', 'ID produk pesanan tidak valid.');
     }
 
     if (
@@ -531,7 +661,7 @@ async function handleCreateOrder(
       qty < 1 ||
       qty > MAX_ITEM_QTY
     ) {
-      return errorResponse(
+      return errResp(
         400,
         'INVALID_QUANTITY',
         `Jumlah untuk produk "${produkId}" harus bilangan bulat positif.`
@@ -540,7 +670,7 @@ async function handleCreateOrder(
 
     const totalQty = (qtyByProduct.get(produkId) ?? 0) + qty;
     if (totalQty > MAX_ITEM_QTY) {
-      return errorResponse(
+      return errResp(
         400,
         'INVALID_QUANTITY',
         `Jumlah untuk produk "${produkId}" melebihi batas maksimal.`
@@ -551,7 +681,7 @@ async function handleCreateOrder(
 
   // Hash kanonik payload agar idempotency key yang sama dengan isi berbeda ditolak (409)
   const canonicalItems = Array.from(qtyByProduct.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCanonicalId(a, b))
     .map(([produkId, qty]) => ({ produkId, qty }));
   const requestHash = await sha256Hex(
     JSON.stringify({
@@ -568,9 +698,24 @@ async function handleCreateOrder(
   const existingOrder = await findInternalOrderByIdempotencyKey(env.DB, idempotencyKey);
   if (existingOrder) {
     if (isSameRequestHash(existingOrder.row.request_hash, requestHash)) {
-      return jsonResponse({ ok: true, data: existingOrder.dto, duplicate: true }, 200);
+      const recoveredToken = await recoverOrderAccessToken(
+        env,
+        existingOrder.row,
+        idempotencyKey,
+        requestHash
+      );
+      return jsonResponse(
+        {
+          ok: true,
+          data: existingOrder.dto,
+          duplicate: true,
+          ...(recoveredToken ? { accessToken: recoveredToken } : {}),
+        },
+        200,
+        corsHeaders
+      );
     }
-    return errorResponse(
+    return errResp(
       409,
       'IDEMPOTENCY_KEY_CONFLICT',
       'Kunci idempotensi sudah digunakan untuk permintaan pesanan yang berbeda.'
@@ -586,7 +731,7 @@ async function handleCreateOrder(
   ).first<Pick<PengaturanRow, 'id' | 'ongkir_standar' | 'minimal_gratis_ongkir'>>();
 
   if (!pengaturan) {
-    return errorResponse(
+    return errResp(
       500,
       'SETTINGS_MISSING',
       'Pengaturan toko di database belum dikonfigurasi.'
@@ -614,28 +759,28 @@ async function handleCreateOrder(
   for (const [produkId, qty] of qtyByProduct.entries()) {
     const produk = productMap.get(produkId);
     if (!produk) {
-      return errorResponse(
+      return errResp(
         404,
         'PRODUCT_NOT_FOUND',
         `Produk "${produkId}" tidak ditemukan atau sedang nonaktif.`
       );
     }
     if (produk.status_stok === 'habis' || produk.sisa_stok <= 0) {
-      return errorResponse(
+      return errResp(
         409,
         'OUT_OF_STOCK',
         `Stok ${produk.nama} sedang habis.`
       );
     }
     if (qty < produk.minimal_order) {
-      return errorResponse(
+      return errResp(
         400,
         'BELOW_MIN_ORDER',
         `Minimal order ${produk.nama} adalah ${produk.minimal_order} ${produk.satuan}.`
       );
     }
     if (qty > produk.sisa_stok) {
-      return errorResponse(
+      return errResp(
         409,
         'INSUFFICIENT_STOCK',
         `Stok ${produk.nama} tersisa ${produk.sisa_stok} ${produk.satuan}.`
@@ -655,7 +800,7 @@ async function handleCreateOrder(
     totals = calculateOrderTotals(itemsForPricing, pengaturan, metode);
   } catch (err) {
     if (err instanceof RangeError) {
-      return errorResponse(
+      return errResp(
         400,
         'INVALID_TOTAL',
         'Nominal pesanan melebihi batas perhitungan aman.'
@@ -668,12 +813,18 @@ async function handleCreateOrder(
   const nowIso = now.toISOString();
   const tanggalTampil = formatTanggalIndonesia(now);
 
-  // Generate token akses acak untuk GET /api/orders/:id (hanya hash yang disimpan di DB)
-  const rawAccessToken = generateAccessToken();
-  const accessTokenHash = await sha256Hex(rawAccessToken);
+  const tokenSecret = getOrderTokenSecret(env);
 
   for (let attempt = 1; attempt <= MAX_ORDER_ID_ATTEMPTS; attempt += 1) {
     const orderId = generateOrderId(now);
+
+    // Jika ORDER_TOKEN_SECRET tersedia di Worker Secret, turunkan token secara deterministik
+    // dari (secret, orderId, idempotencyKey, requestHash) agar replay idempoten yang sah dapat
+    // memulihkan token tanpa menyimpan token mentah di D1. Jika secret belum diset, pakai acak.
+    const rawAccessToken = tokenSecret
+      ? await deriveOrderAccessToken(tokenSecret, orderId, idempotencyKey, requestHash)
+      : generateAccessToken();
+    const accessTokenHash = await sha256Hex(rawAccessToken);
 
     // Pengurangan stok, cek aktif = 1, cek sisa_stok >= qty, pencatatan pergerakan_stok,
     // dan verifikasi changes() = 1 dijalankan secara atomik oleh trigger SQLite
@@ -760,13 +911,17 @@ async function handleCreateOrder(
         total: totals.total,
       };
 
-      return jsonResponse({ ok: true, data: createdOrder, accessToken: rawAccessToken }, 201);
+      return jsonResponse(
+        { ok: true, data: createdOrder, accessToken: rawAccessToken },
+        201,
+        corsHeaders
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : '';
 
       // Error eksplisit dari trigger atomik SQLite
       if (message.includes('ERR_PRODUCT_INACTIVE')) {
-        return errorResponse(
+        return errResp(
           409,
           'PRODUCT_INACTIVE',
           'Salah satu produk baru saja dinonaktifkan. Silakan perbarui keranjang.'
@@ -777,7 +932,7 @@ async function handleCreateOrder(
         message.includes('ERR_STOCK_UPDATE_FAILED') ||
         message.includes('ERR_STOCK_LOG_FAILED')
       ) {
-        return errorResponse(
+        return errResp(
           409,
           'INSUFFICIENT_STOCK',
           'Stok salah satu produk baru saja berubah dan tidak mencukupi. Silakan perbarui keranjang.'
@@ -788,9 +943,24 @@ async function handleCreateOrder(
       const raceExisting = await findInternalOrderByIdempotencyKey(env.DB, idempotencyKey);
       if (raceExisting) {
         if (isSameRequestHash(raceExisting.row.request_hash, requestHash)) {
-          return jsonResponse({ ok: true, data: raceExisting.dto, duplicate: true }, 200);
+          const recoveredToken = await recoverOrderAccessToken(
+            env,
+            raceExisting.row,
+            idempotencyKey,
+            requestHash
+          );
+          return jsonResponse(
+            {
+              ok: true,
+              data: raceExisting.dto,
+              duplicate: true,
+              ...(recoveredToken ? { accessToken: recoveredToken } : {}),
+            },
+            200,
+            corsHeaders
+          );
         }
-        return errorResponse(
+        return errResp(
           409,
           'IDEMPOTENCY_KEY_CONFLICT',
           'Kunci idempotensi sudah digunakan untuk permintaan pesanan yang berbeda.'
@@ -808,7 +978,7 @@ async function handleCreateOrder(
       }
 
       if (message.includes('CHECK constraint failed')) {
-        return errorResponse(
+        return errResp(
           409,
           'ORDER_CONSTRAINT_VIOLATION',
           'Data atau stok pesanan berubah saat diproses. Silakan perbarui keranjang dan coba lagi.'
@@ -816,7 +986,7 @@ async function handleCreateOrder(
       }
 
       console.error('Failed to create order batch:', err);
-      return errorResponse(
+      return errResp(
         500,
         'ORDER_CREATION_FAILED',
         'Pesanan gagal disimpan. Silakan coba lagi.'
@@ -824,7 +994,7 @@ async function handleCreateOrder(
     }
   }
 
-  return errorResponse(
+  return errResp(
     500,
     'ORDER_ID_GENERATION_FAILED',
     'Gagal membuat kode pesanan unik. Silakan coba lagi.'
@@ -880,9 +1050,19 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
 
     if (path === '/api/orders') {
+      if (method === 'OPTIONS') {
+        const originEval = evaluateOrigin(request, url, env.ALLOWED_ORIGINS);
+        if (!originEval.allowed) {
+          return errorResponse(403, 'FORBIDDEN_ORIGIN', 'Asal permintaan tidak diizinkan.');
+        }
+        return new Response(null, {
+          status: 204,
+          headers: buildCorsHeaders(originEval, 'POST, OPTIONS'),
+        });
+      }
       if (method !== 'POST') {
         return errorResponse(405, 'METHOD_NOT_ALLOWED', 'Metode HTTP tidak diizinkan.', {
-          Allow: 'POST',
+          Allow: 'POST, OPTIONS',
         });
       }
       return await handleCreateOrder(env, request, url);
@@ -890,9 +1070,19 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
     const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
     if (orderMatch) {
+      if (method === 'OPTIONS') {
+        const originEval = evaluateOrigin(request, url, env.ALLOWED_ORIGINS);
+        if (!originEval.allowed) {
+          return errorResponse(403, 'FORBIDDEN_ORIGIN', 'Asal permintaan tidak diizinkan.');
+        }
+        return new Response(null, {
+          status: 204,
+          headers: buildCorsHeaders(originEval, 'GET, OPTIONS'),
+        });
+      }
       if (method !== 'GET') {
         return errorResponse(405, 'METHOD_NOT_ALLOWED', 'Metode HTTP tidak diizinkan.', {
-          Allow: 'GET',
+          Allow: 'GET, OPTIONS',
         });
       }
       let orderId: string;
@@ -901,7 +1091,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       } catch {
         return errorResponse(400, 'INVALID_ORDER_ID', 'Kode pesanan tidak valid.');
       }
-      return await handleGetOrderById(env, orderId, request);
+      return await handleGetOrderById(env, orderId, request, url);
     }
 
     return errorResponse(404, 'NOT_FOUND', 'Endpoint API tidak ditemukan.');

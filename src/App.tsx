@@ -28,6 +28,7 @@ import {
   fetchSettings,
 } from './services/api';
 import { buatLinkWhatsApp } from './utils/harga';
+import { hitungPenyesuaianKeranjang } from './utils/checkoutDraft';
 import { ProductBottomSheet } from './components/ProductBottomSheet';
 import { BerandaPage } from './pages/BerandaPage';
 import { ProdukPage } from './pages/ProdukPage';
@@ -99,6 +100,8 @@ export default function App() {
   const [kategoriFilter, setKategoriFilter] = useState<string>('semua');
   const [produkDetail, setProdukDetail] = useState<Produk | null>(null);
   const [keranjang, setKeranjang] = useState<ItemKeranjang[]>(muatKeranjangAwal);
+  const keranjangRef = useRef<ItemKeranjang[]>(keranjang);
+  keranjangRef.current = keranjang;
   const [pesananList, setPesananList] = useState<Pesanan[]>(muatPesananAwal);
   const [orderTokens, setOrderTokens] = useState<Record<string, string>>(muatOrderTokensAwal);
   const [produkList, setProdukList] = useState<Produk[]>(
@@ -195,36 +198,12 @@ export default function App() {
 
   const sesuaikanKeranjangDenganStok = useCallback(
     (freshProducts: Produk[]): string => {
-      const productMap = new Map(freshProducts.map((p) => [p.id, p]));
-      const catatan: string[] = [];
-
-      setKeranjang((prev) => {
-        const next: ItemKeranjang[] = [];
-        for (const item of prev) {
-          const produk = productMap.get(item.produkId);
-          if (!produk || produk.stok === 'habis' || produk.sisaStok <= 0) {
-            catatan.push(`${produk?.nama ?? item.produkId} dihapus karena stok habis/nonaktif`);
-            continue;
-          }
-          if (item.qty > produk.sisaStok) {
-            next.push({ ...item, qty: produk.sisaStok });
-            catatan.push(
-              `${produk.nama} disesuaikan menjadi ${produk.sisaStok} ${produk.satuan}`
-            );
-            continue;
-          }
-          if (item.qty < produk.minimalOrder && produk.sisaStok >= produk.minimalOrder) {
-            next.push({ ...item, qty: produk.minimalOrder });
-            catatan.push(
-              `${produk.nama} disesuaikan ke minimal order ${produk.minimalOrder} ${produk.satuan}`
-            );
-            continue;
-          }
-          next.push(item);
-        }
-        return next;
-      });
-
+      const { next, catatan } = hitungPenyesuaianKeranjang(
+        keranjangRef.current,
+        freshProducts
+      );
+      keranjangRef.current = next;
+      setKeranjang(next);
       return catatan.join('; ');
     },
     []
@@ -275,8 +254,16 @@ export default function App() {
         prev.map((p) => {
           const fresh = updatedMap.get(p.id);
           if (!fresh) return p;
-          // Pertahankan noHp lokal jika server menyembunyikan PII pada GET /api/orders/:id
-          return { ...fresh, noHp: fresh.noHp || p.noHp };
+          // Pertahankan field lokal saat server mengembalikan versi minimal/masking PII
+          return {
+            ...fresh,
+            noHp: fresh.noHp || p.noHp,
+            alamat:
+              fresh.metode === 'antar' && fresh.alamat.includes('•••') && p.alamat
+                ? p.alamat
+                : fresh.alamat,
+            catatan: fresh.catatan || p.catatan,
+          };
         })
       );
     }
@@ -336,8 +323,14 @@ export default function App() {
 
   const tambahKeKeranjang = useCallback(
     (produk: Produk, qtyTambahan: number) => {
-      if (produk.stok === 'habis') {
+      if (produk.stok === 'habis' || produk.sisaStok <= 0) {
         tampilkanToast(`${produk.nama} sedang habis`);
+        return;
+      }
+      if (produk.sisaStok < produk.minimalOrder) {
+        tampilkanToast(
+          `Stok ${produk.nama} (${produk.sisaStok}) kurang dari minimal order (${produk.minimalOrder})`
+        );
         return;
       }
       setKeranjang((prev) => {
@@ -416,11 +409,20 @@ export default function App() {
 
   const pesanLagi = useCallback(
     (pesanan: Pesanan) => {
+      let skipped = 0;
       setKeranjang((prev) => {
         const next = [...prev];
         pesanan.items.forEach((ri) => {
           const produk = produkList.find((p) => p.id === ri.produkId);
-          if (!produk || produk.stok === 'habis') return;
+          if (
+            !produk ||
+            produk.stok === 'habis' ||
+            produk.sisaStok <= 0 ||
+            produk.sisaStok < produk.minimalOrder
+          ) {
+            skipped += 1;
+            return;
+          }
           const idx = next.findIndex((x) => x.produkId === produk.id);
           if (idx >= 0) {
             next[idx] = {
@@ -437,7 +439,11 @@ export default function App() {
         return next;
       });
       pindahHalaman('keranjang');
-      tampilkanToast('Barang dimasukkan kembali ke keranjang');
+      tampilkanToast(
+        skipped > 0
+          ? `Barang tersedia dimasukkan kembali (${skipped} item dilewati karena stok tidak cukup)`
+          : 'Barang dimasukkan kembali ke keranjang'
+      );
     },
     [pindahHalaman, produkList, tampilkanToast]
   );

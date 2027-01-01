@@ -28,36 +28,29 @@ import {
   buatLinkWhatsApp,
   formatRupiah,
   hitungRingkasanKeranjang,
+  normalisasiItemPesanan,
   susunPesanPesananWA,
 } from '../utils/harga';
+import {
+  STORAGE_PENDING_IDEMPOTENCY,
+  buildCheckoutDraft,
+  buildCheckoutFingerprint,
+  evaluatePendingSubmit,
+  parsePendingCheckout,
+  type ParsedPendingCheckout,
+  type PendingCheckoutState,
+} from '../utils/checkoutDraft';
 import { SwipeCartItem } from '../components/SwipeCartItem';
 
-const STORAGE_PENDING_IDEMPOTENCY = 'toko_grosir_contoh_pending_checkout_v1';
-
-interface PendingCheckoutKey {
-  fingerprint: string;
-  key: string;
-}
-
-function bacaPendingIdempotencyKey(): PendingCheckoutKey | null {
+function bacaPendingCheckout(): ParsedPendingCheckout {
   try {
-    const raw = sessionStorage.getItem(STORAGE_PENDING_IDEMPOTENCY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PendingCheckoutKey>;
-    if (
-      typeof parsed.fingerprint === 'string' &&
-      typeof parsed.key === 'string' &&
-      parsed.key.length >= 8
-    ) {
-      return { fingerprint: parsed.fingerprint, key: parsed.key };
-    }
-    return null;
+    return parsePendingCheckout(sessionStorage.getItem(STORAGE_PENDING_IDEMPOTENCY));
   } catch {
-    return null;
+    return { status: 'none' };
   }
 }
 
-function simpanPendingIdempotencyKey(value: PendingCheckoutKey | null): void {
+function tulisPendingCheckout(value: PendingCheckoutState | null): void {
   try {
     if (!value) {
       sessionStorage.removeItem(STORAGE_PENDING_IDEMPOTENCY);
@@ -68,6 +61,9 @@ function simpanPendingIdempotencyKey(value: PendingCheckoutKey | null): void {
     // Abaikan jika sessionStorage dibatasi
   }
 }
+
+const PESAN_PEMULIHAN_VALID =
+  'Percobaan pesanan sebelumnya belum mendapat kepastian dari server. Data pesanan telah dipulihkan—silakan tekan ulang tombol pesan untuk mengecek atau mengulang tanpa membuat pesanan ganda.';
 
 interface KeranjangPageProps {
   keranjang: ItemKeranjang[];
@@ -94,17 +90,36 @@ export function KeranjangPage({
   onPindahHalaman,
   onToast,
 }: KeranjangPageProps) {
-  const [metode, setMetode] = useState<MetodePengiriman>('antar');
-  const [namaPemesan, setNamaPemesan] = useState('');
-  const [noHp, setNoHp] = useState('');
-  const [alamat, setAlamat] = useState('');
-  const [catatan, setCatatan] = useState('');
-  const [errorForm, setErrorForm] = useState('');
+  const [initialPending] = useState<ParsedPendingCheckout>(bacaPendingCheckout);
+  const initialDraft = initialPending.status === 'valid' ? initialPending.state.draft : null;
+
+  const [metode, setMetode] = useState<MetodePengiriman>(initialDraft?.metode ?? 'antar');
+  const [namaPemesan, setNamaPemesan] = useState(initialDraft?.namaPemesan ?? '');
+  const [noHp, setNoHp] = useState(initialDraft?.noHp ?? '');
+  const [alamat, setAlamat] = useState(
+    initialDraft && initialDraft.metode === 'antar' ? initialDraft.alamat : ''
+  );
+  const [catatan, setCatatan] = useState(initialDraft?.catatan ?? '');
+  const [errorForm, setErrorForm] = useState(() => {
+    if (initialPending.status === 'valid') return PESAN_PEMULIHAN_VALID;
+    if (initialPending.status === 'incomplete') return initialPending.reason;
+    return '';
+  });
   const [sedangMengirim, setSedangMengirim] = useState(false);
-  const idempotencyKeyRef = useRef<string>('');
-  const fingerprintRef = useRef<string>('');
+  const [pendingCheckout, setPendingCheckout] =
+    useState<ParsedPendingCheckout>(initialPending);
+  const pendingRef = useRef<ParsedPendingCheckout>(initialPending);
+  const isSubmittingRef = useRef<boolean>(false);
 
   const ringkasan = hitungRingkasanKeranjang(keranjang, daftarProduk, metode, pengaturan);
+  const itemValidTernormalisasi = normalisasiItemPesanan(
+    ringkasan.detail.map((d) => d.item)
+  );
+  const itemTidakDitemukan =
+    daftarProduk.length > 0
+      ? keranjang.filter((item) => !daftarProduk.some((p) => p.id === item.produkId))
+      : [];
+  const katalogSedangMemuat = keranjang.length > 0 && daftarProduk.length === 0;
   const progressGratisOngkir = Math.min(
     100,
     pengaturan.minimalGratisOngkir > 0
@@ -112,40 +127,55 @@ export function KeranjangPage({
       : 100
   );
 
-  const checkoutFingerprint = JSON.stringify({
+  const currentDraft = buildCheckoutDraft({
     metode,
-    namaPemesan: namaPemesan.trim(),
-    noHp: noHp.trim(),
-    alamat: metode === 'antar' ? alamat.trim() : 'Ambil di toko',
-    catatan: catatan.trim(),
-    items: [...keranjang]
-      .sort((a, b) => a.produkId.localeCompare(b.produkId))
-      .map((i) => ({ produkId: i.produkId, qty: i.qty })),
+    namaPemesan,
+    noHp,
+    alamat,
+    catatan,
+    items: itemValidTernormalisasi,
   });
+  const checkoutFingerprint = buildCheckoutFingerprint(currentDraft);
 
-  // Pertahankan kunci idempotensi yang sama bila payload tidak berubah (mis. retry setelah timeout/5xx).
-  // Reset hanya saat isi keranjang atau detail checkout berubah.
+  // Sinkronkan ref pending agar handler async selalu membaca status terbaru.
+  // Sengaja TIDAK menghapus pendingCheckout saat fingerprint berubah sementara
+  // (mis. ketika browser baru reload atau katalog masih dimuat).
   useEffect(() => {
-    const stored = bacaPendingIdempotencyKey();
-    if (stored && stored.fingerprint === checkoutFingerprint) {
-      idempotencyKeyRef.current = stored.key;
-      fingerprintRef.current = stored.fingerprint;
-    } else if (fingerprintRef.current && fingerprintRef.current !== checkoutFingerprint) {
-      idempotencyKeyRef.current = '';
-      fingerprintRef.current = checkoutFingerprint;
-      simpanPendingIdempotencyKey(null);
-    } else {
-      fingerprintRef.current = checkoutFingerprint;
-    }
-  }, [checkoutFingerprint]);
+    pendingRef.current = pendingCheckout;
+  }, [pendingCheckout]);
 
-  const bersihkanPendingKey = () => {
-    idempotencyKeyRef.current = '';
-    simpanPendingIdempotencyKey(null);
+  const simpanPendingState = (value: PendingCheckoutState | null) => {
+    tulisPendingCheckout(value);
+    const parsed: ParsedPendingCheckout = value
+      ? { status: 'valid', state: value }
+      : { status: 'none' };
+    pendingRef.current = parsed;
+    setPendingCheckout(parsed);
   };
 
-  const susunObjekPesananLokal = (): Pesanan => {
-    const nomorAcak = String(Math.floor(1000 + Math.random() * 9000));
+  const bersihkanPendingKey = () => {
+    simpanPendingState(null);
+  };
+
+  const handlePulihkanDraft = () => {
+    if (pendingCheckout.status !== 'valid') return;
+    const { draft } = pendingCheckout.state;
+    setMetode(draft.metode);
+    setNamaPemesan(draft.namaPemesan);
+    setNoHp(draft.noHp);
+    setAlamat(draft.metode === 'antar' ? draft.alamat : '');
+    setCatatan(draft.catatan);
+    setErrorForm(PESAN_PEMULIHAN_VALID);
+  };
+
+  const handleBatalkanPending = () => {
+    if (sedangMengirim) return;
+    bersihkanPendingKey();
+    setErrorForm('');
+    onToast('Percobaan pesanan sebelumnya dibatalkan. Anda dapat mengirim pesanan baru.');
+  };
+
+  const susunObjekPesanDasar = (id: string): Pesanan => {
     const tanggal = new Intl.DateTimeFormat('id-ID', {
       day: 'numeric',
       month: 'long',
@@ -155,7 +185,7 @@ export function KeranjangPage({
     }).format(new Date());
 
     return {
-      id: `GC-${new Date().getFullYear()}-${nomorAcak}`,
+      id,
       tanggal,
       status: 'Menunggu konfirmasi',
       metode,
@@ -176,6 +206,11 @@ export function KeranjangPage({
       ongkir: ringkasan.ongkir,
       total: ringkasan.total,
     };
+  };
+
+  const susunObjekPesananLokal = (): Pesanan => {
+    const nomorAcak = String(Math.floor(1000 + Math.random() * 9000));
+    return susunObjekPesanDasar(`GC-${new Date().getFullYear()}-${nomorAcak}`);
   };
 
   const validasiForm = (): boolean => {
@@ -203,46 +238,91 @@ export function KeranjangPage({
   };
 
   const handlePesanWA = async () => {
-    if (sedangMengirim) return;
+    if (sedangMengirim || isSubmittingRef.current) return;
     if (!validasiForm()) return;
 
+    // Blokir submit setiap kali ada item yang tidak ditemukan, terlepas dari callback sinkronisasi (M-5)
+    if (itemTidakDitemukan.length > 0) {
+      if (onSesuaikanStokKeranjang) {
+        const ringkasPenyesuaian = onSesuaikanStokKeranjang(daftarProduk);
+        setErrorForm(
+          `Beberapa produk lama di keranjang sudah tidak tersedia dan telah disinkronkan${
+            ringkasPenyesuaian ? `: ${ringkasPenyesuaian}` : ''
+          }. Silakan periksa kembali keranjang Anda sebelum memesan.`
+        );
+      } else {
+        setErrorForm(
+          'Beberapa produk di keranjang sudah tidak tersedia. Hapus produk tersebut atau muat ulang halaman sebelum mengirim pesanan.'
+        );
+      }
+      return;
+    }
+
+    // Evaluasi lifecycle Idempotency-Key sebelum mengirim (H-3)
+    const pendingDecision = evaluatePendingSubmit(
+      pendingRef.current,
+      checkoutFingerprint,
+      katalogSedangMemuat
+    );
+    if (
+      pendingDecision.action === 'block_loading' ||
+      pendingDecision.action === 'block_mismatch' ||
+      pendingDecision.action === 'block_incomplete'
+    ) {
+      setErrorForm(pendingDecision.reason);
+      return;
+    }
+
+    const activeIdempotencyKey =
+      pendingDecision.action === 'reuse_key'
+        ? pendingDecision.key
+        : generateIdempotencyKey();
+
+    isSubmittingRef.current = true;
     setSedangMengirim(true);
     setErrorForm('');
 
-    if (!idempotencyKeyRef.current) {
-      const stored = bacaPendingIdempotencyKey();
-      if (stored && stored.fingerprint === checkoutFingerprint) {
-        idempotencyKeyRef.current = stored.key;
-      } else {
-        idempotencyKeyRef.current = generateIdempotencyKey();
-      }
-    }
-    simpanPendingIdempotencyKey({
+    const inFlightState: PendingCheckoutState = {
+      version: 2,
+      key: activeIdempotencyKey,
       fingerprint: checkoutFingerprint,
-      key: idempotencyKeyRef.current,
-    });
+      status: 'in_flight',
+      savedAt: Date.now(),
+      draft: currentDraft,
+    };
+    simpanPendingState(inFlightState);
 
     try {
       let pesananFinal: Pesanan;
       let accessToken: string | undefined;
+      let replayWithoutToken = false;
 
       try {
         const result = await createOrder(
           {
-            metode,
-            namaPemesan: namaPemesan.trim(),
-            noHp: noHp.trim(),
-            alamat: metode === 'antar' ? alamat.trim() : 'Ambil di toko',
-            catatan: catatan.trim(),
-            items: keranjang,
+            metode: currentDraft.metode,
+            namaPemesan: currentDraft.namaPemesan,
+            noHp: currentDraft.noHp,
+            alamat: currentDraft.alamat,
+            catatan: currentDraft.catatan,
+            items: currentDraft.items,
           },
-          idempotencyKeyRef.current
+          activeIdempotencyKey
         );
-        // Pada respons replay duplikat, server menyembunyikan noHp PII; gunakan input form hanya untuk teks WA
-        pesananFinal = result.pesanan.noHp
-          ? result.pesanan
-          : { ...result.pesanan, noHp: noHp.trim() };
+        // Pada respons replay duplikat, server meminimalkan data pribadi (noHp, alamat, catatan).
+        // Gunakan input form saat ini hanya di perangkat pelanggan untuk menyusun teks WhatsApp.
+        pesananFinal = {
+          ...result.pesanan,
+          noHp: result.pesanan.noHp || currentDraft.noHp,
+          alamat:
+            result.pesanan.metode === 'antar' &&
+            (!result.pesanan.alamat || result.pesanan.alamat.includes('•••'))
+              ? currentDraft.alamat
+              : result.pesanan.alamat,
+          catatan: result.pesanan.catatan || currentDraft.catatan,
+        };
         accessToken = result.accessToken;
+        replayWithoutToken = result.duplicate && !result.accessToken;
         bersihkanPendingKey();
         await onMuatUlangProduk?.();
       } catch (err) {
@@ -252,22 +332,36 @@ export function KeranjangPage({
           bersihkanPendingKey();
         } else if (err instanceof ApiError && err.isUnknownOutcome) {
           // Hasil request tidak pasti (timeout, jaringan putus, 500/502/503/504).
-          // Pertahankan Idempotency-Key & keranjang, jangan buat pesanan palsu, jangan buka WA.
+          // Pertahankan Idempotency-Key, draft minimum, & keranjang; jangan buat pesanan palsu.
+          simpanPendingState({ ...inFlightState, status: 'unknown_outcome' });
           setErrorForm(
             `${err.message} Status pesanan belum dapat dipastikan. Keranjang Anda tetap aman—silakan tekan ulang tombol pesan untuk mencoba kembali tanpa membuat pesanan ganda.`
           );
           return;
         } else if (err instanceof ApiError) {
-          // Penolakan pasti dari server (400/403/404/409). Jangan kosongkan keranjang atau buka WA.
-          let pesanError = err.message;
-          bersihkanPendingKey();
+          // Jangan hapus key pada error sementara/gateway (401/403/429).
+          const shouldClearKey =
+            err.status === 400 ||
+            err.status === 404 ||
+            err.status === 409 ||
+            err.status === 413 ||
+            err.status === 415;
+          if (shouldClearKey) {
+            bersihkanPendingKey();
+          } else {
+            simpanPendingState({ ...inFlightState, status: 'unknown_outcome' });
+          }
 
-          if (
-            err.status === 409 &&
-            (err.code === 'INSUFFICIENT_STOCK' ||
-              err.code === 'OUT_OF_STOCK' ||
-              err.code === 'PRODUCT_INACTIVE')
-          ) {
+          let pesanError = err.message;
+          const needsCatalogSync =
+            (err.status === 409 &&
+              (err.code === 'INSUFFICIENT_STOCK' ||
+                err.code === 'OUT_OF_STOCK' ||
+                err.code === 'PRODUCT_INACTIVE')) ||
+            (err.status === 404 && err.code === 'PRODUCT_NOT_FOUND') ||
+            (err.status === 400 && err.code === 'BELOW_MIN_ORDER');
+
+          if (needsCatalogSync) {
             const freshProducts = await onMuatUlangProduk?.();
             if (Array.isArray(freshProducts) && onSesuaikanStokKeranjang) {
               const ringkasPenyesuaian = onSesuaikanStokKeranjang(freshProducts);
@@ -280,7 +374,8 @@ export function KeranjangPage({
           setErrorForm(pesanError);
           return;
         } else {
-          // Error tak terduga di klien: pertahankan key demi keamanan
+          // Error tak terduga di klien: pertahankan key & draft demi keamanan
+          simpanPendingState({ ...inFlightState, status: 'unknown_outcome' });
           setErrorForm('Terjadi kendala saat memproses pesanan. Silakan coba lagi.');
           return;
         }
@@ -289,15 +384,23 @@ export function KeranjangPage({
       const pesanWA = susunPesanPesananWA(pesananFinal, pengaturan);
       const url = buatLinkWhatsApp(pesanWA, pengaturan);
       onBuatPesanan(pesananFinal, accessToken);
+      if (replayWithoutToken) {
+        onToast(
+          `Pesanan ${pesananFinal.id} sudah tercatat sebelumnya (pemantauan otomatis tidak tersedia untuk hasil retry ini)`
+        );
+      }
       bukaTautanWhatsApp(url);
     } finally {
+      isSubmittingRef.current = false;
       setSedangMengirim(false);
     }
   };
 
   const handleSalinPesan = async () => {
-    const pesanan = susunObjekPesananLokal();
-    const pesanWA = susunPesanPesananWA(pesanan, pengaturan);
+    if (sedangMengirim) return;
+    // Draft pesan tidak membuat kode pesanan acak lokal agar tidak dianggap kode resmi server
+    const draft = susunObjekPesanDasar('');
+    const pesanWA = susunPesanPesananWA(draft, pengaturan);
     try {
       await navigator.clipboard.writeText(pesanWA);
       onToast('Daftar belanja disalin ke clipboard');
@@ -327,6 +430,29 @@ export function KeranjangPage({
           Mulai Belanja Sembako
           <ArrowRight className="h-4 w-4" aria-hidden="true" />
         </button>
+        {pendingCheckout.status !== 'none' && (
+          <div
+            role="alert"
+            className="mt-6 rounded-2xl border border-senja-200 bg-senja-50/70 p-4 text-left text-sm text-stone-700"
+          >
+            <p className="font-semibold text-senja-700">
+              {pendingCheckout.status === 'valid'
+                ? 'Ada percobaan pesanan sebelumnya yang hasilnya belum pasti.'
+                : pendingCheckout.reason}
+            </p>
+            <p className="mt-1 text-stone-600">
+              Kunci transaksi sebelumnya tetap disimpan sementara di tab ini agar tidak terjadi
+              pesanan ganda.
+            </p>
+            <button
+              type="button"
+              onClick={handleBatalkanPending}
+              className="mt-2.5 text-sm font-semibold text-hutan-800 underline underline-offset-2 hover:text-hutan-700"
+            >
+              Mulai pesanan baru
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -379,6 +505,7 @@ export function KeranjangPage({
               barisTotal={baris.barisTotal}
               hematBaris={baris.hematBaris}
               nextTier={baris.nextTier}
+              disabled={sedangMengirim}
               onUbahQty={onUbahQty}
               onHapus={onHapusItem}
             />
@@ -395,8 +522,9 @@ export function KeranjangPage({
             <div className="mt-3 grid grid-cols-1 gap-2.5 min-[380px]:grid-cols-2">
               <button
                 type="button"
+                disabled={sedangMengirim}
                 onClick={() => setMetode('antar')}
-                className={`flex min-h-[76px] flex-col items-start rounded-2xl border p-3.5 text-left transition-colors ${
+                className={`flex min-h-[76px] flex-col items-start rounded-2xl border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                   metode === 'antar'
                     ? 'border-hutan-800 bg-hutan-800 text-white'
                     : 'border-stone-200 bg-white text-stone-700 hover:border-hutan-600'
@@ -415,8 +543,9 @@ export function KeranjangPage({
 
               <button
                 type="button"
+                disabled={sedangMengirim}
                 onClick={() => setMetode('ambil')}
-                className={`flex min-h-[76px] flex-col items-start rounded-2xl border p-3.5 text-left transition-colors ${
+                className={`flex min-h-[76px] flex-col items-start rounded-2xl border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                   metode === 'ambil'
                     ? 'border-hutan-800 bg-hutan-800 text-white'
                     : 'border-stone-200 bg-white text-stone-700 hover:border-hutan-600'
@@ -449,10 +578,11 @@ export function KeranjangPage({
                 <input
                   id="input-nama"
                   type="text"
+                  disabled={sedangMengirim}
                   value={namaPemesan}
                   onChange={(e) => setNamaPemesan(e.target.value)}
                   placeholder="Contoh: Ibu Siti - Warung Mawar"
-                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100"
+                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100 disabled:bg-stone-50 disabled:opacity-70"
                 />
               </div>
 
@@ -466,10 +596,11 @@ export function KeranjangPage({
                 <input
                   id="input-hp"
                   type="tel"
+                  disabled={sedangMengirim}
                   value={noHp}
                   onChange={(e) => setNoHp(e.target.value)}
                   placeholder="08xx-xxxx-xxxx"
-                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100"
+                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100 disabled:bg-stone-50 disabled:opacity-70"
                 />
               </div>
 
@@ -484,10 +615,11 @@ export function KeranjangPage({
                   <textarea
                     id="input-alamat"
                     rows={2}
+                    disabled={sedangMengirim}
                     value={alamat}
                     onChange={(e) => setAlamat(e.target.value)}
                     placeholder="Jalan, nomor rumah/warung, patokan dekat..."
-                    className="mt-1 w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100"
+                    className="mt-1 w-full rounded-xl border border-stone-200 px-3.5 py-2.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100 disabled:bg-stone-50 disabled:opacity-70"
                   />
                 </div>
               )}
@@ -502,18 +634,40 @@ export function KeranjangPage({
                 <input
                   id="input-catatan"
                   type="text"
+                  disabled={sedangMengirim}
                   value={catatan}
                   onChange={(e) => setCatatan(e.target.value)}
                   placeholder="Contoh: minta rasa goreng semua, kirim pagi"
-                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100"
+                  className="mt-1 h-11 w-full rounded-xl border border-stone-200 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-hutan-700 focus:outline-none focus:ring-2 focus:ring-hutan-100 disabled:bg-stone-50 disabled:opacity-70"
                 />
               </div>
             </div>
 
             {errorForm && (
-              <p className="mt-3 text-sm font-semibold text-senja-700" role="alert">
-                {errorForm}
-              </p>
+              <div className="mt-3 space-y-2" role="alert">
+                <p className="text-sm font-semibold text-senja-700">{errorForm}</p>
+                {pendingCheckout.status !== 'none' && !sedangMengirim && (
+                  <div className="flex flex-wrap gap-3 text-sm">
+                    {pendingCheckout.status === 'valid' &&
+                      pendingCheckout.state.fingerprint !== checkoutFingerprint && (
+                        <button
+                          type="button"
+                          onClick={handlePulihkanDraft}
+                          className="font-semibold text-hutan-800 underline underline-offset-2 hover:text-hutan-700"
+                        >
+                          Pulihkan data sebelumnya
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={handleBatalkanPending}
+                      className="font-semibold text-stone-600 underline underline-offset-2 hover:text-stone-900"
+                    >
+                      Mulai pesanan baru
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -563,8 +717,9 @@ export function KeranjangPage({
 
             <button
               type="button"
+              disabled={sedangMengirim}
               onClick={handleSalinPesan}
-              className="mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white px-4 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50"
+              className="mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white px-4 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Copy className="h-4 w-4" aria-hidden="true" />
               Salin format pesan

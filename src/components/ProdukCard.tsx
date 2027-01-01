@@ -18,7 +18,8 @@ export function ProdukCard({ produk, onPilih, onTambahCepat }: ProdukCardProps) 
 
   const infoStok = labelStok(produk.stok);
   const termurah = getHargaTermurah(produk);
-  const habis = produk.stok === 'habis';
+  const habis = produk.stok === 'habis' || produk.sisaStok <= 0;
+  const tidakBisaDipesan = habis || produk.sisaStok < produk.minimalOrder;
   const punyaGrosir = termurah < produk.hargaEceran;
 
   const updateTilt = (clientX: number, clientY: number) => {
@@ -112,7 +113,7 @@ export function ProdukCard({ produk, onPilih, onTambahCepat }: ProdukCardProps) 
             </div>
             <button
               type="button"
-              disabled={habis}
+              disabled={tidakBisaDipesan}
               onClick={() => onTambahCepat(produk)}
               aria-label={`Tambah ${produk.nama} ke keranjang`}
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-hutan-800 text-white transition-colors hover:bg-hutan-700 active:scale-95 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400"

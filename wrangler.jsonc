@@ -1,7 +1,7 @@
 {
   // Konfigurasi Cloudflare Worker + D1 Database + Static Assets (hasil build Vite)
   // Sesuaikan "database_id" setelah menjalankan: npx wrangler d1 create toko-grosir-db
-  "name": "grosir-webapp",
+  "name": "grosir-web-app",
   "main": "worker/index.ts",
   "compatibility_date": "2026-01-01",
   "assets": {
@@ -15,6 +15,24 @@
       "binding": "DB",
       "database_name": "toko-grosir-db",
       "database_id": "ec01ed6e-1be1-488a-b859-b5b075dbc011"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "ORDER_CREATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "ORDER_READ_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
     }
   ]
 }

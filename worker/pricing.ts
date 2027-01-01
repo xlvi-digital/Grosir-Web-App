@@ -28,16 +28,17 @@ export function selectActiveTier(
   hargaEceranFallback: number,
   qty: number
 ): HargaTierDTO {
-  if (tiers.length === 0) {
-    return {
-      minQty: 1,
-      harga: hargaEceranFallback,
-      label: 'Eceran',
-    };
+  const fallback: HargaTierDTO = {
+    minQty: 1,
+    harga: hargaEceranFallback,
+    label: 'Eceran',
+  };
+  if (!Array.isArray(tiers) || tiers.length === 0) {
+    return fallback;
   }
 
   const sorted = [...tiers].sort((a, b) => a.minQty - b.minQty);
-  let aktif = sorted[0];
+  let aktif: HargaTierDTO = fallback;
   for (const tier of sorted) {
     if (qty >= tier.minQty) {
       aktif = tier;

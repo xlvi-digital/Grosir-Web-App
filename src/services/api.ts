@@ -17,7 +17,10 @@ const DEFAULT_TIMEOUT_MS = 4500;
  * Di produksi, seluruh kegagalan API ditampilkan sebagai error nyata.
  */
 export const ALLOW_LOCAL_FALLBACK =
-  import.meta.env.DEV || import.meta.env.VITE_ENABLE_LOCAL_FALLBACK === 'true';
+  import.meta.env.VITE_ENABLE_LOCAL_FALLBACK === 'true' ||
+  (import.meta.env.DEV &&
+    import.meta.env.MODE !== 'production' &&
+    import.meta.env.MODE !== 'cloudflare');
 
 export class ApiError extends Error {
   status: number;
@@ -134,18 +137,26 @@ async function requestJson<T>(
     // Di preview AI Studio (Vite SPA tanpa Cloudflare Worker), rute /api/* mengembalikan HTML
     const isHtmlPreview =
       ALLOW_LOCAL_FALLBACK && contentType.toLowerCase().includes('text/html');
-    const isServerError = response.status >= 500;
-    throw new ApiError(
-      isHtmlPreview
-        ? 'Endpoint API belum tersedia di lingkungan preview ini.'
-        : 'Server mengembalikan respons yang tidak dapat dibaca.',
-      {
-        status: response.status,
-        code: isHtmlPreview ? 'API_UNAVAILABLE' : 'NON_JSON_RESPONSE',
-        isUnavailable: true,
-        isUnknownOutcome: !isHtmlPreview && (isServerError || response.status >= 200),
-      }
-    );
+    const isUnknownNonJson =
+      response.status >= 500 || (response.status >= 200 && response.status < 300);
+
+    let message = 'Server mengembalikan respons yang tidak dapat dibaca.';
+    let code = 'NON_JSON_RESPONSE';
+    if (isHtmlPreview) {
+      message = 'Endpoint API belum tersedia di lingkungan preview ini.';
+      code = 'API_UNAVAILABLE';
+    } else if (response.status === 403) {
+      message = 'Permintaan ditolak oleh perlindungan keamanan server.';
+    } else if (response.status === 429) {
+      message = 'Terlalu banyak permintaan. Silakan tunggu sebentar lalu coba lagi.';
+    }
+
+    throw new ApiError(message, {
+      status: response.status,
+      code,
+      isUnavailable: isHtmlPreview || response.status >= 500,
+      isUnknownOutcome: !isHtmlPreview && isUnknownNonJson,
+    });
   }
 
   let payload: ApiEnvelope<T>;

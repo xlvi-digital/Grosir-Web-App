@@ -1,6 +1,11 @@
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  ORDER_TOKEN_SECRET?: string;
+  ORDER_TOKEN_TTL_DAYS?: string;
+  ALLOWED_ORIGINS?: string;
+  ORDER_CREATE_LIMITER?: RateLimit;
+  ORDER_READ_LIMITER?: RateLimit;
 }
 
 export type StatusStok = 'tersedia' | 'menipis' | 'habis';
@@ -148,6 +153,7 @@ export interface PesananRow {
   total: number;
   tanggal_tampil: string;
   is_contoh: number;
+  created_at: string;
 }
 
 export interface PesananInternalRow extends PesananRow {

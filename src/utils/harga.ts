@@ -1,4 +1,5 @@
 import { PENGATURAN_TOKO } from '../pengaturan';
+import { compareCanonicalId } from './checkoutDraft';
 import type {
   HargaTier,
   ItemKeranjang,
@@ -13,8 +14,17 @@ export function formatRupiah(nilai: number): string {
 }
 
 export function getTierAktif(produk: Produk, qty: number): HargaTier {
+  const fallback: HargaTier = {
+    minQty: 1,
+    harga: produk.hargaEceran,
+    label: 'Eceran',
+  };
+  if (!Array.isArray(produk.tierHarga) || produk.tierHarga.length === 0) {
+    return fallback;
+  }
+
   const sorted = [...produk.tierHarga].sort((a, b) => a.minQty - b.minQty);
-  let aktif = sorted[0];
+  let aktif: HargaTier = fallback;
   for (const tier of sorted) {
     if (qty >= tier.minQty) {
       aktif = tier;
@@ -27,6 +37,9 @@ export function getTierBerikutnya(
   produk: Produk,
   qty: number
 ): { tier: HargaTier; kurang: number } | null {
+  if (!Array.isArray(produk.tierHarga) || produk.tierHarga.length === 0) {
+    return null;
+  }
   const sorted = [...produk.tierHarga].sort((a, b) => a.minQty - b.minQty);
   const next = sorted.find((t) => t.minQty > qty);
   if (!next) return null;
@@ -34,7 +47,22 @@ export function getTierBerikutnya(
 }
 
 export function getHargaTermurah(produk: Produk): number {
+  if (!Array.isArray(produk.tierHarga) || produk.tierHarga.length === 0) {
+    return produk.hargaEceran;
+  }
   return Math.min(...produk.tierHarga.map((t) => t.harga));
+}
+
+export function normalisasiItemPesanan(items: ItemKeranjang[]): ItemKeranjang[] {
+  const qtyByProduct = new Map<string, number>();
+  for (const item of items) {
+    const produkId = item.produkId.trim();
+    if (!produkId) continue;
+    qtyByProduct.set(produkId, (qtyByProduct.get(produkId) ?? 0) + item.qty);
+  }
+  return Array.from(qtyByProduct.entries())
+    .sort(([a], [b]) => compareCanonicalId(a, b))
+    .map(([produkId, qty]) => ({ produkId, qty }));
 }
 
 export function hitungRingkasanKeranjang(
@@ -110,7 +138,7 @@ export function susunPesanPesananWA(
 
   const lines = [
     `Halo *${pengaturan.namaToko}*, saya ingin memesan:`,
-    `Kode: ${pesanan.id}`,
+    pesanan.id ? `Kode: ${pesanan.id}` : 'Kode: (draft daftar belanja - belum dikonfirmasi)',
     '',
     '*Daftar Belanja:*',
     barisBarang,

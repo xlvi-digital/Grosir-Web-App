@@ -9,7 +9,8 @@ export type StatusPesanan =
   | 'Sedang disiapkan'
   | 'Dalam pengiriman'
   | 'Siap diambil'
-  | 'Selesai';
+  | 'Selesai'
+  | 'Dibatalkan';
 
 export interface HargaTier {
   /** Jumlah minimal untuk mendapat harga ini */
